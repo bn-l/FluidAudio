@@ -546,6 +546,7 @@ public actor CoherePipeline {
         wordTimestamps: Bool = true,
         alignmentComputeUnits: MLComputeUnits = .cpuAndGPU,
         shortWindowEncoders: Bool = false,
+        shortWindowEncoderComputeUnits: MLComputeUnits? = nil,
         crossKVDecoder: Bool = false
     ) async throws -> LoadedModels {
         let units = resolveComputeUnits(
@@ -630,14 +631,35 @@ public actor CoherePipeline {
                 .multiArrayConstraint?.shape.last?.intValue ?? 3_500
             let stem = encoderURL.deletingPathExtension().lastPathComponent
             let candidates = (try? fm.contentsOfDirectory(at: encoderDir, includingPropertiesForKeys: nil)) ?? []
-            for url in candidates where url.pathExtension == "mlmodelc" && url.lastPathComponent.hasPrefix(stem + "_") {
-                let bucket = try await MLModel.load(contentsOf: url, configuration: encoderConfig)
+            // A multifunction `<stem>_multi.mlmodelc` (functions `s<N>`) wins over
+            // separate `<stem>_<N>s.mlmodelc` files.
+            let multi = candidates.first { $0.lastPathComponent == stem + "_multi.mlmodelc" }
+            var sources: [(url: URL, function: String?)] = []
+            if let multi, #available(macOS 15.0, iOS 18.0, *) {
+                // `s35` is the full window, which `encoder` already is.
+                let names = try await MLModelAsset(url: multi).functionNames.filter { $0 != "s35" }
+                sources = names.map { (multi, $0) }
+            } else {
+                sources = candidates
+                    .filter { $0.pathExtension == "mlmodelc" && $0.lastPathComponent.hasPrefix(stem + "_") }
+                    .filter { !$0.lastPathComponent.hasSuffix("_multi.mlmodelc") }
+                    .map { ($0, nil) }
+            }
+            for source in sources {
+                let config = MLModelConfiguration()
+                config.computeUnits = shortWindowEncoderComputeUnits ?? units.encoder
+                if let function = source.function, #available(macOS 15.0, iOS 18.0, *) {
+                    config.functionName = function
+                }
+                let bucket = try await MLModel.load(contentsOf: source.url, configuration: config)
                 guard
                     let frames = bucket.modelDescription.inputDescriptionsByName["input_features"]?
                         .multiArrayConstraint?.shape.last?.intValue, frames < fullFrames
                 else { continue }
                 encoderBuckets.append(EncoderBucket(melFrames: frames, model: bucket))
-                pipelineLogger.info("Loaded short-window encoder \(url.lastPathComponent) (\(frames) mel frames)")
+                pipelineLogger.info(
+                    "Loaded short-window encoder \(source.url.lastPathComponent)\(source.function.map { ":" + $0 } ?? "") "
+                        + "(\(frames) mel frames, \(describe(config.computeUnits)))")
             }
             encoderBuckets.sort { $0.melFrames < $1.melFrames }
         }
