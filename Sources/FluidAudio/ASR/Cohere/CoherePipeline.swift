@@ -383,13 +383,26 @@ public actor CoherePipeline {
         /// found `cohere_encoder_v2` and `cohere_alignment_head` (2.0 repos);
         /// `nil` means results carry no word timings.
         public let alignment: AlignmentModels?
+        /// Shorter fixed-window copies of `encoder` (`cohere_encoder_v3_<N>s.mlmodelc`),
+        /// shortest first. A window whose mel fits one is encoded there instead
+        /// of being padded to 35 s; its outputs are padded back to the full
+        /// encoder's frame count, which the decoder and heads mask anyway.
+        public let encoderBuckets: [EncoderBucket]
+        /// `cohere_cross_kv`: `encoder_hidden_states` → every layer's
+        /// cross-attention keys and values (`cross_<n>`), run once per window.
+        /// When set, `decoder` is `cohere_decoder_cross_cached`, which takes
+        /// those instead of `encoder_hidden_states`.
+        public let crossKV: MLModel?
 
         public init(
             encoder: MLModel, decoder: MLModel, vocabulary: [Int: String], decoderVariant: DecoderVariant,
             cacheLength: Int, cacheDataType: MLMultiArrayDataType, encoderComputeUnits: MLComputeUnits,
             decoderComputeUnits: MLComputeUnits, model: CohereAsrConfig.Model, numDecoderLayers: Int,
-            numKVHeads: Int, headDim: Int, alignment: AlignmentModels? = nil
+            numKVHeads: Int, headDim: Int, alignment: AlignmentModels? = nil, encoderBuckets: [EncoderBucket] = [],
+            crossKV: MLModel? = nil
         ) {
+            self.encoderBuckets = encoderBuckets
+            self.crossKV = crossKV
             self.encoder = encoder
             self.decoder = decoder
             self.vocabulary = vocabulary
@@ -404,6 +417,12 @@ public actor CoherePipeline {
             self.headDim = headDim
             self.alignment = alignment
         }
+    }
+
+    /// A shorter fixed-window encoder and the mel frames it takes.
+    public struct EncoderBucket: Sendable {
+        public let melFrames: Int
+        public let model: MLModel
     }
 
     /// Cohere Transcribe 2.0's word timestamp heads (`cohere_alignment_head`,
@@ -525,7 +544,9 @@ public actor CoherePipeline {
         encoderComputeUnits: MLComputeUnits? = nil,
         decoderComputeUnits: MLComputeUnits? = nil,
         wordTimestamps: Bool = true,
-        alignmentComputeUnits: MLComputeUnits = .cpuAndGPU
+        alignmentComputeUnits: MLComputeUnits = .cpuAndGPU,
+        shortWindowEncoders: Bool = false,
+        crossKVDecoder: Bool = false
     ) async throws -> LoadedModels {
         let units = resolveComputeUnits(
             shared: computeUnits, encoder: encoderComputeUnits, decoder: decoderComputeUnits)
@@ -586,10 +607,40 @@ public actor CoherePipeline {
             throw CohereAsrError.modelNotFound(
                 "Decoder not found at \(decoderURL.path) (variant: \(decoderVariant)).")
         }
+        var crossKV: MLModel?
+        if crossKVDecoder {
+            let kvURL = decoderDir.appendingPathComponent("cohere_cross_kv.mlmodelc")
+            let stepURL = decoderDir.appendingPathComponent("cohere_decoder_cross_cached.mlmodelc")
+            if fm.fileExists(atPath: kvURL.path), fm.fileExists(atPath: stepURL.path) {
+                crossKV = try await MLModel.load(contentsOf: kvURL, configuration: decoderConfig)
+                decoderURL = stepURL
+                pipelineLogger.info("Cross-attention K/V once per window: \(kvURL.lastPathComponent)")
+            } else {
+                pipelineLogger.warning("crossKVDecoder set but \(kvURL.path) / \(stepURL.path) missing")
+            }
+        }
 
         pipelineLogger.info(
             "Loading encoder from \(encoderURL.path) (\(describe(units.encoder)))")
         let encoder = try await MLModel.load(contentsOf: encoderURL, configuration: encoderConfig)
+        var encoderBuckets: [EncoderBucket] = []
+        if shortWindowEncoders {
+            let fullFrames =
+                encoder.modelDescription.inputDescriptionsByName["input_features"]?
+                .multiArrayConstraint?.shape.last?.intValue ?? 3_500
+            let stem = encoderURL.deletingPathExtension().lastPathComponent
+            let candidates = (try? fm.contentsOfDirectory(at: encoderDir, includingPropertiesForKeys: nil)) ?? []
+            for url in candidates where url.pathExtension == "mlmodelc" && url.lastPathComponent.hasPrefix(stem + "_") {
+                let bucket = try await MLModel.load(contentsOf: url, configuration: encoderConfig)
+                guard
+                    let frames = bucket.modelDescription.inputDescriptionsByName["input_features"]?
+                        .multiArrayConstraint?.shape.last?.intValue, frames < fullFrames
+                else { continue }
+                encoderBuckets.append(EncoderBucket(melFrames: frames, model: bucket))
+                pipelineLogger.info("Loaded short-window encoder \(url.lastPathComponent) (\(frames) mel frames)")
+            }
+            encoderBuckets.sort { $0.melFrames < $1.melFrames }
+        }
         pipelineLogger.info(
             "Loading decoder from \(decoderURL.path) (\(describe(units.decoder)))")
         let decoder = try await MLModel.load(contentsOf: decoderURL, configuration: decoderConfig)
@@ -659,7 +710,9 @@ public actor CoherePipeline {
             numDecoderLayers: layout.layers,
             numKVHeads: layout.kvHeads,
             headDim: layout.headDim,
-            alignment: alignment)
+            alignment: alignment,
+            encoderBuckets: encoderBuckets,
+            crossKV: crossKV)
     }
 
     /// Layer count, KV heads and head dimension of a cache-external decoder:
@@ -974,10 +1027,11 @@ public actor CoherePipeline {
     ) async throws -> WindowOutput {
         let total0 = CFAbsoluteTimeGetCurrent()
 
-        // 1) Mel spectrogram + pad to 3500
+        // 1) Mel spectrogram + pad to the shortest encoder window that holds it (3500 = 35 s)
         let melOut = CohereMelSpectrogram(config: melConfig).compute(audio: audio)
+        let bucket = models.encoderBuckets.first { $0.melFrames >= melOut.validFrames }
         let (paddedMel, featureLength) = CohereMelSpectrogram.padOrTruncate(
-            mel: melOut.mel, validFrames: melOut.validFrames, fixedFrames: 3_500)
+            mel: melOut.mel, validFrames: melOut.validFrames, fixedFrames: bucket?.melFrames ?? 3_500)
         guard featureLength > 0 else {
             throw CohereAsrError.invalidInput("Audio too short to extract mel features")
         }
@@ -985,8 +1039,10 @@ public actor CoherePipeline {
         // 2) Encoder
         let enc0 = CFAbsoluteTimeGetCurrent()
         let encoded = try await runEncoder(
-            paddedMel: paddedMel, featureLength: featureLength, encoder: models.encoder,
-            model: models.model, keepAlignmentInputs: models.alignment != nil)
+            paddedMel: paddedMel, featureLength: featureLength, encoder: bucket?.model ?? models.encoder,
+            model: models.model, keepAlignmentInputs: models.alignment != nil,
+            fullEncoderFrames: bucket == nil ? nil : models.encoder.modelDescription
+                .outputDescriptionsByName["hidden_states"]?.multiArrayConstraint?.shape[1].intValue)
         let encoderHidden = encoded.hidden
         let encoderValid = encoded.encoderValidFrames
         let encoderSecs = CFAbsoluteTimeGetCurrent() - enc0
@@ -1006,7 +1062,8 @@ public actor CoherePipeline {
             headDim: models.headDim,
             cacheLength: models.cacheLength,
             cacheDType: models.cacheDataType,
-            useStaticSelfMask: models.decoderVariant.usesStaticSelfMask)
+            useStaticSelfMask: models.decoderVariant.usesStaticSelfMask,
+            crossKV: models.crossKV)
         let decoderSecs = CFAbsoluteTimeGetCurrent() - dec0
         let prefix = label.map { "\($0): " } ?? ""
         if decoded.hitCap {
@@ -1612,22 +1669,25 @@ public actor CoherePipeline {
 
     private static func runEncoder(
         paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model,
-        keepAlignmentInputs: Bool = false
+        keepAlignmentInputs: Bool = false, fullEncoderFrames: Int? = nil
     ) async throws -> EncoderOutput {
         // One pool per window around the input wrappers as well (#1245).
         try autoreleasepool {
             try encodeWindow(
                 paddedMel: paddedMel, featureLength: featureLength, encoder: encoder, model: model,
-                keepAlignmentInputs: keepAlignmentInputs)
+                keepAlignmentInputs: keepAlignmentInputs, fullEncoderFrames: fullEncoderFrames)
         }
     }
 
+    /// `fullEncoderFrames` set means `encoder` is a short-window bucket: its
+    /// outputs are zero-padded to that many frames and the alignment mel to
+    /// 3500, the shapes the decoder and the word timestamp heads take.
     private static func encodeWindow(
         paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model,
-        keepAlignmentInputs: Bool
+        keepAlignmentInputs: Bool, fullEncoderFrames: Int?
     ) throws -> EncoderOutput {
         let nMels = CohereAsrConfig.numMelBins
-        let nFrames = 3_500
+        let nFrames = paddedMel.first?.count ?? 3_500
 
         let mel = try MLMultiArray(
             shape: [1, NSNumber(value: nMels), NSNumber(value: nFrames)], dataType: .float32)
@@ -1656,14 +1716,66 @@ public actor CoherePipeline {
                 let ts = out.featureValue(for: "word_timestamp_states")?.multiArrayValue,
                 let wb = out.featureValue(for: "word_boundary_states")?.multiArrayValue
             {
-                alignmentInputs = AlignmentInputs(wordTimestampStates: ts, wordBoundaryStates: wb, mel: mel)
+                if let fullEncoderFrames {
+                    alignmentInputs = AlignmentInputs(
+                        wordTimestampStates: try padRows(ts, to: fullEncoderFrames),
+                        wordBoundaryStates: try padRows(wb, to: fullEncoderFrames),
+                        mel: try padMelFrames(paddedMel, to: 3_500))
+                } else {
+                    alignmentInputs = AlignmentInputs(wordTimestampStates: ts, wordBoundaryStates: wb, mel: mel)
+                }
             }
+            if let fullEncoderFrames { return (try padRows(hidden, to: fullEncoderFrames), alignmentInputs) }
             return (hidden, alignmentInputs)
         }
         let encoderSeqLen = hidden.shape[1].intValue
         let encoderValid = model.encoderValidFrames(
             featureLength: featureLength, encoderSeqLen: encoderSeqLen)
         return EncoderOutput(hidden: hidden, encoderValidFrames: encoderValid, alignmentInputs: alignmentInputs)
+    }
+
+    /// `[1, T, C]` → `[1, rows, C]`, zeros after row `T`, same element type,
+    /// packed. Reads through the source strides (Neural Engine outputs pad
+    /// their rows).
+    static func padRows(_ array: MLMultiArray, to rows: Int) throws -> MLMultiArray {
+        let shape = array.shape.map(\.intValue)
+        guard shape.count == 3, shape[1] < rows else { return array }
+        let (t, c) = (shape[1], shape[2])
+        let strides = array.strides.map(\.intValue)
+        let out = try MLMultiArray(shape: [1, NSNumber(value: rows), NSNumber(value: c)], dataType: array.dataType)
+        switch array.dataType {
+        case .float16:
+            let src = array.dataPointer.assumingMemoryBound(to: UInt16.self)
+            let dst = out.dataPointer.assumingMemoryBound(to: UInt16.self)
+            dst.initialize(repeating: 0, count: rows * c)
+            for r in 0..<t {
+                for k in 0..<c { dst[r * c + k] = src[r * strides[1] + k * strides[2]] }
+            }
+        case .float32:
+            let src = array.dataPointer.assumingMemoryBound(to: Float.self)
+            let dst = out.dataPointer.assumingMemoryBound(to: Float.self)
+            dst.initialize(repeating: 0, count: rows * c)
+            for r in 0..<t {
+                for k in 0..<c { dst[r * c + k] = src[r * strides[1] + k * strides[2]] }
+            }
+        default:
+            throw CohereAsrError.encodingFailed("Cannot pad encoder output of type \(array.dataType.rawValue)")
+        }
+        return out
+    }
+
+    /// The `[1, 128, frames]` fp32 mel the word timestamp heads take, from a
+    /// shorter padded mel, zeros after it.
+    static func padMelFrames(_ mel: [[Float]], to frames: Int) throws -> MLMultiArray {
+        let nMels = mel.count
+        let out = try MLMultiArray(shape: [1, NSNumber(value: nMels), NSNumber(value: frames)], dataType: .float32)
+        let dst = out.dataPointer.assumingMemoryBound(to: Float.self)
+        dst.initialize(repeating: 0, count: nMels * frames)
+        for m in 0..<nMels {
+            let row = mel[m]
+            for f in 0..<min(row.count, frames) { dst[m * frames + f] = row[f] }
+        }
+        return out
     }
 
     // MARK: Word timestamps
@@ -1869,7 +1981,8 @@ public actor CoherePipeline {
         headDim: Int,
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
-        useStaticSelfMask: Bool
+        useStaticSelfMask: Bool,
+        crossKV: MLModel? = nil
     ) async throws -> DecodeOutput {
         // One pool per window around the caches, masks and feature wrappers
         // the loop sets up once; each step drains its own pool inside (#1245).
@@ -1887,7 +2000,8 @@ public actor CoherePipeline {
                 headDim: headDim,
                 cacheLength: cacheLength,
                 cacheDType: cacheDType,
-                useStaticSelfMask: useStaticSelfMask)
+                useStaticSelfMask: useStaticSelfMask,
+                crossKV: crossKV)
         }
     }
 
@@ -1904,7 +2018,8 @@ public actor CoherePipeline {
         headDim: Int,
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
-        useStaticSelfMask: Bool
+        useStaticSelfMask: Bool,
+        crossKV: MLModel?
     ) throws -> DecodeOutput {
         let cacheShape: [NSNumber] = [
             1,
@@ -1936,6 +2051,18 @@ public actor CoherePipeline {
         let inputIdVal = MLFeatureValue(multiArray: inputId)
         let positionIdVal = MLFeatureValue(multiArray: positionId)
         let encHiddenVal = MLFeatureValue(multiArray: encoderHidden)
+        // Cross-attention keys/values for the whole window, computed once; the
+        // step model reads them in place of `encoder_hidden_states`.
+        var encoderInputs: [String: MLFeatureValue] = ["encoder_hidden_states": encHiddenVal]
+        if let crossKV {
+            let out = try crossKV.prediction(
+                from: MLDictionaryFeatureProvider(dictionary: ["encoder_hidden_states": encHiddenVal]))
+            encoderInputs = [:]
+            for name in out.featureNames {
+                guard let array = out.featureValue(for: name)?.multiArrayValue else { continue }
+                encoderInputs[name] = MLFeatureValue(multiArray: array)
+            }
+        }
         let crossMaskVal = MLFeatureValue(multiArray: crossMask)
         let kInNames = (0..<numLayers).map { "k_cache_\($0)" }
         let vInNames = (0..<numLayers).map { "v_cache_\($0)" }
@@ -1982,10 +2109,10 @@ public actor CoherePipeline {
             var in0: [String: MLFeatureValue] = [
                 "input_id": inputIdVal,
                 "position_id": positionIdVal,
-                "encoder_hidden_states": encHiddenVal,
                 "cross_attention_mask": crossMaskVal,
                 "attention_mask": staticSelfMaskVal,
             ]
+            in0.merge(encoderInputs) { a, _ in a }
             var in1 = in0
             var back0: [String: Any] = [:]
             var back1: [String: Any] = [:]
@@ -2091,10 +2218,10 @@ public actor CoherePipeline {
                     var inputs: [String: MLFeatureValue] = [
                         "input_id": inputIdVal,
                         "position_id": positionIdVal,
-                        "encoder_hidden_states": encHiddenVal,
                         "cross_attention_mask": crossMaskVal,
                         "attention_mask": selfMaskVal,
                     ]
+                    inputs.merge(encoderInputs) { a, _ in a }
                     for i in 0..<numLayers {
                         inputs[kInNames[i]] = MLFeatureValue(multiArray: kCaches[i])
                         inputs[vInNames[i]] = MLFeatureValue(multiArray: vCaches[i])
